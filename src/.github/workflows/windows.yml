@@ -1,0 +1,291 @@
+name: Windows
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'scripts/**'
+
+  pull_request:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'scripts/**'
+
+permissions:
+  contents: read
+
+jobs:
+  msvc:
+    # windows-2022 has Visual Studio 2022, the oldest MSVC tested; windows-2025 and windows-11-arm
+    # have the newest Visual Studio of GitHub's runners
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-2022, windows-2025 ]
+        platform: [ x64 ]
+        build_type: [ Debug, Release ]
+        std: [ 17, 20 ]
+        no_exceptions: [ 'OFF' ]
+
+        include:
+          # Builds and tests with no exceptions
+          - os: windows-2022
+            platform: x64
+            build_type: Release
+            std: 17
+            no_exceptions: 'ON'
+
+          # Builds and tests on a native ARM64 runner
+          - os: windows-11-arm
+            platform: ARM64
+            build_type: Release
+            std: 17
+            no_exceptions: 'OFF'
+
+          # The newest standard with the MSVC STL
+          - os: windows-2025
+            platform: x64
+            build_type: Release
+            std: 23
+            no_exceptions: 'OFF'
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Create Build Environment
+        run: cmake -E make_directory ${{github.workspace}}/../build
+
+      - name: Configure
+        shell: bash         # Use a bash shell for $GITHUB_WORKSPACE.
+        working-directory: ${{github.workspace}}/../build
+        run: |
+          cmake -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DQUILL_NO_EXCEPTIONS=${{ matrix.no_exceptions }} \
+              -DQUILL_BUILD_BENCHMARKS=${{ matrix.build_type == 'Release' && matrix.no_exceptions == 'OFF' && 'ON' || 'OFF' }} \
+              "-DCMAKE_EXE_LINKER_FLAGS_DEBUG=-debug -INCREMENTAL:NO" "-DCMAKE_SHARED_LINKER_FLAGS_DEBUG=-debug -INCREMENTAL:NO" \
+              -A ${{matrix.platform}} -DCMAKE_CXX_STANDARD=${{matrix.std}} -DQUILL_BUILD_TESTS=ON \
+              -DQUILL_BUILD_EXAMPLES=ON -DQUILL_VERBOSE_MAKEFILE=ON $GITHUB_WORKSPACE
+
+      - name: Build
+        working-directory: ${{github.workspace}}/../build
+        run: |
+          $threads = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+          cmake --build . --config ${{matrix.build_type}} --parallel $threads
+
+      - name: Test
+        working-directory: ${{github.workspace}}/../build
+        run: |
+          $threads = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+          ctest --build-config ${{matrix.build_type}} --parallel $threads --output-on-failure
+
+      - name: Test installation to a native Windows pkg-config directory
+        if: matrix.platform == 'x64' && matrix.build_type == 'Debug' && matrix.std == 17
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'quill-install-build'
+          $pcdir = Join-Path $env:RUNNER_TEMP 'quill pkgconfig'
+          $prefix = "$env:RUNNER_TEMP/quill-install".Replace('\', '/')
+          cmake -S . -B $build "-DQUILL_PKGCONFIG_DIR=$pcdir" -DQUILL_INC_DIR=custom-headers
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --install $build --prefix $prefix
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $includedir = Get-Content "$pcdir/quill.pc" -TotalCount 1
+          if ($includedir -ne "includedir=$prefix/custom-headers") {
+            throw "quill.pc contains '$includedir', expected 'includedir=$prefix/custom-headers'"
+          }
+
+      - name: Test the CMake package
+        if: matrix.platform == 'x64' && matrix.build_type == 'Debug' && matrix.std == 17
+        shell: bash
+        run: bash .github/scripts/test_cmake_package.sh
+
+  clang_msvc:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        llvm: [ "19.1.7", "23.1.7" ]
+        build_type: [ Debug, Release ]
+        std: [ 17 ]
+
+        include:
+          # clang-cl uses the standard library of the runner's Visual Studio, and the newest one needs
+          # a newer clang than the oldest one tested
+          - llvm: "19.1.7"
+            os: windows-2022
+          - llvm: "23.1.7"
+            os: windows-2025
+
+          - llvm: "19.1.7"
+            os: windows-2022
+            build_type: Release
+            std: 20
+          - llvm: "23.1.7"
+            os: windows-2025
+            build_type: Release
+            std: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install LLVM ${{ matrix.llvm }}
+        uses: ./.github/actions/install-llvm
+        with:
+          version: ${{ matrix.llvm }}
+
+      - name: Create Build Directory
+        run: cmake -E make_directory ${{github.workspace}}/../build
+
+      - name: Configure with Clang
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          cmake -S . -B "${{ github.workspace }}/../build" -G "Ninja" \
+            -DCMAKE_C_COMPILER=clang-cl \
+            -DCMAKE_CXX_COMPILER=clang-cl \
+            -DCMAKE_BUILD_TYPE=${{matrix.build_type}} \
+            -DCMAKE_CXX_STANDARD=${{matrix.std}} \
+            -DQUILL_BUILD_TESTS=ON \
+            -DQUILL_BUILD_EXAMPLES=ON \
+            -DQUILL_VERBOSE_MAKEFILE=ON
+
+      - name: Build
+        working-directory: ${{github.workspace}}/../build
+        run: |
+          $threads = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+          cmake --build . --config ${{matrix.build_type}} --parallel $threads
+
+      - name: Test
+        working-directory: ${{github.workspace}}/../build
+        run: |
+          ctest --build-config ${{matrix.build_type}} --output-on-failure
+
+  clang_libcxx:
+    name: clang-cl with libc++
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      LLVM_VERSION: "23.1.7"
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install LLVM ${{ env.LLVM_VERSION }}
+        uses: ./.github/actions/install-llvm
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Check out libc++ sources
+        uses: actions/checkout@v5
+        with:
+          repository: llvm/llvm-project
+          ref: llvmorg-${{ env.LLVM_VERSION }}
+          path: llvm-project
+          sparse-checkout: |
+            cmake
+            libc
+            libcxx
+            llvm/cmake
+            runtimes
+
+      - name: Build libc++
+        shell: pwsh
+        run: |
+          $build_dir = Join-Path $env:RUNNER_TEMP "libcxx-build"
+          $clang_cl = Join-Path $env:LLVM_PATH "bin\clang-cl.exe"
+
+          cmake -S llvm-project/runtimes -B $build_dir -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_C_COMPILER=$clang_cl" `
+            "-DCMAKE_CXX_COMPILER=$clang_cl" `
+            -DLLVM_ENABLE_RUNTIMES=libcxx `
+            -DLLVM_INCLUDE_TESTS=OFF `
+            -DLLVM_INCLUDE_DOCS=OFF `
+            -DLIBCXX_ENABLE_SHARED=OFF
+          cmake --build $build_dir --target cxx --parallel
+
+      - name: Configure with Clang and libc++
+        shell: pwsh
+        run: |
+          $build_dir = Join-Path $env:RUNNER_TEMP "quill-build"
+          $libcxx_dir = Join-Path $env:RUNNER_TEMP "libcxx-build"
+          # Forward slashes: CMake's compiler checks drop the backslashes of these paths
+          $libcxx_include = (Join-Path $libcxx_dir "include\c++\v1").Replace('\', '/')
+          $libcxx_lib = (Join-Path $libcxx_dir "lib").Replace('\', '/')
+          $clang_cl = Join-Path $env:LLVM_PATH "bin\clang-cl.exe"
+
+          # Prevent clang-cl's MSVC compatibility headers from selecting the MSVC STL.
+          $cxx_flags = @(
+            "/EHsc"
+            "/D_YVALS"
+            "/D_YVALS_CORE_H_"
+            "/D_CRT_STDIO_ISO_WIDE_SPECIFIERS"
+            "/DDOCTEST_CONFIG_NO_WINDOWS_SEH"
+            "/clang:-stdlib++-isystem"
+            "/clang:$libcxx_include"
+          ) -join " "
+          $linker_flags = "/LIBPATH:$libcxx_lib libc++.lib msvcprt.lib"
+
+          cmake -S . -B $build_dir -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_C_COMPILER=$clang_cl" `
+            "-DCMAKE_CXX_COMPILER=$clang_cl" `
+            "-DCMAKE_CXX_FLAGS=$cxx_flags" `
+            "-DCMAKE_EXE_LINKER_FLAGS=$linker_flags" `
+            "-DCMAKE_SHARED_LINKER_FLAGS=$linker_flags" `
+            -DCMAKE_CXX_STANDARD=17 `
+            -DQUILL_BUILD_TESTS=ON `
+            -DQUILL_BUILD_EXAMPLES=ON `
+            -DQUILL_VERBOSE_MAKEFILE=ON
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $build_dir = Join-Path $env:RUNNER_TEMP "quill-build"
+          $threads = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+          cmake --build $build_dir --parallel $threads
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $build_dir = Join-Path $env:RUNNER_TEMP "quill-build"
+          $threads = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
+          ctest --test-dir $build_dir --parallel $threads --output-on-failure
+
+  mingw:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    strategy:
+      fail-fast: false
+      matrix:
+        sys: [mingw64, ucrt64]
+        build_type: [Release]
+        std: [17]
+        with_tests: [ ON ]
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          release: false
+          msystem: ${{matrix.sys}}
+          # MSYS2 deprecated MINGW64, but it is the environment that tests the msvcrt C runtime
+          suppress-deprecation-warnings: msystem-mingw64
+          pacboy: cc:p cmake:p ninja:p
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: cmake -B ../build -DCMAKE_BUILD_TYPE=${{matrix.build_type}} -DCMAKE_CXX_STANDARD=${{matrix.std}} -DQUILL_BUILD_TESTS=${{matrix.with_tests}} -DQUILL_BUILD_EXAMPLES=ON -DQUILL_VERBOSE_MAKEFILE=ON
+      - name: Build
+        run: cmake --build ../build
+      - name: Test
+        run: ctest --test-dir ../build --parallel $(nproc) --output-on-failure

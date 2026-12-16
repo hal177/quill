@@ -1,0 +1,136 @@
+name: BSD
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'scripts/**'
+  pull_request:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'scripts/**'
+
+permissions:
+  contents: read
+
+# Each job builds every test and example: the build checks that the whole tree compiles on that BSD.
+# The C++17 jobs run every test and the C++20 jobs only multi_frontend_threads. Do not limit the build
+# to the tests that are run.
+jobs:
+  FreeBSD:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Release ]
+        std: [ 17, 20 ]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: FreeBSD Build and Test (${{ matrix.build_type }}, C++${{ matrix.std }})
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '15.1'
+          arch: 'x86_64'
+          mem: 8192
+          cpu: 4
+          usesh: true
+          prepare: |
+            pkg install -y cmake
+          run: |
+            cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_CXX_STANDARD=${{ matrix.std }} -DQUILL_VERBOSE_MAKEFILE=ON -DQUILL_BUILD_TESTS=ON -DQUILL_BUILD_EXAMPLES=ON "$GITHUB_WORKSPACE"
+            cmake --build . --config ${{ matrix.build_type }} --parallel 4
+            ctest --build-config ${{ matrix.build_type }} --parallel 4 --output-on-failure ${{ matrix.std == 20 && '-R "^multi_frontend_threads$"' || '' }}
+
+  NetBSD:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Release ]
+        std: [ 17, 20 ]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: NetBSD Build and Test (${{ matrix.build_type }}, C++${{ matrix.std }})
+        uses: vmactions/netbsd-vm@v1
+        with:
+          release: '11.1'
+          arch: 'x86_64'
+          mem: 8192
+          cpu: 4
+          usesh: true
+          prepare: |
+            /usr/sbin/pkg_add cmake
+          run: |
+            cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_CXX_STANDARD=${{ matrix.std }} -DQUILL_VERBOSE_MAKEFILE=ON -DQUILL_BUILD_TESTS=ON -DQUILL_BUILD_EXAMPLES=ON "$GITHUB_WORKSPACE"
+            cmake --build . --config ${{ matrix.build_type }} --parallel 4
+            ctest --build-config ${{ matrix.build_type }} --parallel 4 --output-on-failure ${{ matrix.std == 20 && '-R "^multi_frontend_threads$"' || '' }}
+
+  OpenBSD:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Release ]
+        std: [ 17, 20 ]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: OpenBSD Build and Test (${{ matrix.build_type }}, C++${{ matrix.std }})
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: '8.0'
+          arch: 'x86_64'
+          mem: 8192
+          cpu: 4
+          usesh: true
+          prepare: |
+            pkg_add cmake
+          run: |
+            cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_CXX_STANDARD=${{ matrix.std }} -DQUILL_VERBOSE_MAKEFILE=ON -DQUILL_BUILD_TESTS=ON -DQUILL_BUILD_EXAMPLES=ON "$GITHUB_WORKSPACE"
+            cmake --build . --config ${{ matrix.build_type }} --parallel 4
+            ctest --build-config ${{ matrix.build_type }} --parallel 4 --output-on-failure ${{ matrix.std == 20 && '-R "^multi_frontend_threads$"' || '' }}
+
+  DragonFlyBSD:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [ Release ]
+        std: [ 17, 20 ]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: DragonFly Build and Test (${{ matrix.build_type }}, C++${{ matrix.std }})
+        uses: vmactions/dragonflybsd-vm@v1
+        with:
+          release: '6.4.2'
+          mem: 8192
+          cpu: 4
+          usesh: true
+          prepare: |
+            pkg upgrade -y
+            pkg install -y cmake gcc12
+          run: |
+            cmake -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_C_COMPILER=$(which gcc12) -DCMAKE_CXX_COMPILER=$(which g++12) -DCMAKE_CXX_STANDARD=${{ matrix.std }} -DQUILL_VERBOSE_MAKEFILE=ON -DQUILL_BUILD_TESTS=ON -DQUILL_BUILD_EXAMPLES=ON "$GITHUB_WORKSPACE"
+            cmake --build . --config ${{ matrix.build_type }} --parallel 4
+            ctest --build-config ${{ matrix.build_type }} --parallel 4 --output-on-failure ${{ matrix.std == 20 && '-R "^multi_frontend_threads$"' || '' }}

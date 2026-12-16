@@ -1,0 +1,210 @@
+.. title:: Sink Types
+
+.. meta::
+   :description: The built-in Quill sinks for C++ logging: console, file, rotating file, JSON, logfmt, syslog, systemd, Android and null sinks, and their configuration options.
+
+Sink Types
+==========
+
+Choose a built-in sink for your output destination. See :doc:`sinks` for creating, sharing and extending sinks.
+
+ConsoleSink
+~~~~~~~~~~~
+
+``ConsoleSink`` writes to ``stdout`` or ``stderr``. ``ConsoleSinkConfig::ColourMode::Automatic`` enables colour
+on supported terminals, including Windows consoles, unless ``NO_COLOR`` has a value.
+
+For UTF-8 on a Windows console, call ``SetConsoleOutputCP(CP_UTF8)`` and disable or customize
+:cpp:member:`BackendOptions::check_printable_char` to preserve the bytes. Redirection to a pipe or file
+writes the bytes without console code-page conversion.
+
+FileSink
+~~~~~~~~
+
+:cpp:class:`FileSink` opens one sink per normalized path. Retrieve it by path with :cpp:func:`FrontendImpl::get_sink`.
+``FileSinkConfig::set_file_header()`` supplies bytes, such as a CSV header, for every empty file opened,
+including rotations. Appending to a non-empty file preserves its header. ``FileEventNotifier::after_open``
+sees the file before the header is written.
+
+If an external tool renames the file and creates a regular file at its path, a flush following a
+write detects the replacement. It writes buffered records to the renamed file, then reopens the
+configured path with the original open mode and callbacks. With ``fsync`` enabled, it syncs the
+renamed file before closing it even if the minimum interval has not elapsed. Retargeting a symbolic
+link leaves the original sink attached to the file it opened. If that file is then removed, the sink
+reports through ``BackendOptions::error_notifier`` that it cannot open it again. If reopening the original target
+fails, later writes retry it periodically without waiting for the backend to become idle.
+
+**Buffered writes.** The sink writes when its own buffer fills or the worker flushes it.
+``FileSinkConfig::set_write_buffer_size()`` sets capacity (default 256 KiB).
+Writes through the callback handle stay in order with records. ``setvbuf`` on that handle does not resize
+the sink buffer. On failure such as a full disk, the sink retains buffered bytes and the remainder of a
+record larger than its buffer for a later successful write. Bytes it cannot retain are lost, possibly
+leaving a partial record.
+
+**Direct writes.** ``set_write_buffer_size(0)`` bypasses the sink buffer. Each record uses the handle
+available to ``after_open`` and ``before_close``. Callbacks can retain and configure it. Direct writes are
+slower. Windows writes each record immediately. Elsewhere the ``FILE*`` uses C library buffering unless
+binary framing other than ``BinaryRecordFraming::None`` or ``PcapWriter`` selects unbuffered mode.
+``after_open`` can change it with ``setvbuf``. On failure an unbuffered handle lets the sink retain the
+record remainder. A buffered stream can discard bytes.
+
+**Windows paths.** A ``std::string`` filename uses the active code page. For other characters pass a
+``std::filesystem::path`` built from a wide string.
+
+.. code-block:: cpp
+
+    auto file_sink = quill::Frontend::create_or_get_sink<quill::FileSink>(
+      std::filesystem::path{L"C:\\logs\\\u65e5\u8a8c.log"}, quill::FileSinkConfig{});
+
+File Callbacks
+^^^^^^^^^^^^^^
+
+:cpp:class:`FileEventNotifier` exposes ``quill::FileEventNotifierHandle`` (Windows
+``HANDLE``, otherwise ``FILE*``). ``before_write`` runs during normal writes. ``before_open``, ``after_open``,
+``before_close`` and ``after_close`` run on the thread opening or closing the file. Even successive invocations
+of the same callback can use different threads, so callbacks must be thread-safe.
+
+If ``before_write`` changes the record's length, size-based rotation still tests its original size. Rotation
+can occur up to one transformed message earlier or later than the exact threshold.
+
+.. literalinclude:: snippets/quill_docs_example_file.cpp
+   :language: cpp
+   :linenos:
+
+RotatingFileSink
+~~~~~~~~~~~~~~~~
+
+:cpp:type:`RotatingFileSink` adds size, interval or daily rotation to ``FileSink``.
+
+- In append mode, startup detects previous rotations for every ``RotationNamingScheme``, including base names
+  without extensions. All count toward ``max_backup_files`` and startup removes the oldest excess backups.
+  ``set_overwrite_rolled_files(false)`` preserves existing files. ``FilenameAppendOption::StartDateTime`` gives
+  each run a separate set.
+- If cleanup or recovery requires a scan and the directory cannot be listed (even if writable), the sink
+  throws ``QuillError`` and leaves the files intact to avoid overwriting an undiscovered backup. Open mode
+  ``w`` with ``set_remove_old_files(false)`` skips the scan.
+
+.. literalinclude:: ../examples/rotating_file_logging.cpp
+   :language: cpp
+   :linenos:
+
+JsonFileSink/JsonConsoleSink
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. literalinclude:: snippets/quill_docs_example_json_logging.cpp
+   :language: cpp
+   :linenos:
+
+RotatingJsonFileSink
+~~~~~~~~~~~~~~~~~~~~
+
+:cpp:type:`RotatingJsonFileSink` adds size, interval or daily rotation to ``JsonFileSink``.
+
+.. literalinclude:: ../examples/rotating_json_file_logging.cpp
+   :language: cpp
+   :linenos:
+
+LogfmtFileSink/LogfmtConsoleSink
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:cpp:class:`LogfmtFileSink` and :cpp:class:`LogfmtConsoleSink` write each record as one logfmt line, space-separated
+``key=value`` pairs:
+
+.. code-block:: text
+
+   time=2026-12-02T09:30:15.123456789Z level=INFO logger=app caller=main.cpp:24 thread=4127 msg="Request 7 from alice done" request_id=7 user=alice
+
+- ``time`` is the time of the record in UTC, in RFC 3339 with nanoseconds, ``level`` its name in
+  ``BackendOptions::log_level_descriptions``, ``caller`` the file and line of the log statement and ``thread`` the
+  id of the thread that logged it. ``time`` reads the timestamp as nanoseconds since the Unix epoch, so a
+  :ref:`custom clock <timestamp_types:providing a custom timestamp>` with another epoch shows another date.
+- ``msg`` is the formatted message, for the people who read the line, where a JSON sink writes the format string.
+  Each :ref:`named argument <logging_macros:named placeholders>` follows as a key of its own. A name that is empty,
+  is a key above or has a space, ``=``, ``"`` or control character is renamed: each such byte becomes ``_``, an empty
+  name ``_``, and ``_1``, ``_2`` and so on are added until no other key of the line is the same. Other names stay as
+  they are.
+- A value is written in double quotes when it is empty or has a space, ``=``, ``"`` or a control character.
+  Within the quotes, ``"``, ``\``, new lines, tabs and carriage returns are escaped with a backslash and other
+  control characters as ``\u00XX``. Other bytes of keys and values, e.g. UTF-8, are written as they are.
+- The pattern formatter does not apply and binary records are ignored. ``quill::RotatingSink<quill::LogfmtFileSink>``,
+  from ``quill/sinks/RotatingSink.h``, with a ``RotatingFileSinkConfig`` rotates the file.
+
+.. literalinclude:: snippets/quill_docs_logfmt_logging.cpp
+   :language: cpp
+   :linenos:
+
+SyslogSink
+~~~~~~~~~~
+
+:cpp:class:`SyslogSink` writes through the process-global syslog API. Use one identifier, option set and
+facility per process. Separate instances cannot configure these independently.
+
+**Macro names.** ``<syslog.h>``, which ``SyslogSink.h`` and ``SystemdSink.h`` include, defines names such as
+``LOG_INFO`` and ``LOG_WARNING``. Keep ``SyslogSink.h`` or ``SystemdSink.h`` in the setup ``.cpp`` to confine the
+conflict. Other files can then use short ``LOG_*`` names. For logging in the same translation unit, define
+``QUILL_DISABLE_NON_PREFIXED_MACROS`` and use ``QUILL_LOG_*``. The two approaches can be combined.
+
+.. literalinclude:: snippets/quill_docs_syslog_sink.cpp
+   :language: cpp
+   :linenos:
+
+StreamSink
+~~~~~~~~~~
+
+:cpp:class:`StreamSink` writes to C ``FILE*`` streams, including ``stdout``, ``stderr`` and application files.
+It also underlies :cpp:class:`ConsoleSink`. Open your stream with ``fopen()`` or POSIX ``fdopen()`` and pass
+the handle to the constructor. The filename is an identifier. The application owns the stream and must
+keep it open until the backend finishes.
+
+For an unbuffered stream, such as a pipe writer, enable retries on signal interruption in two steps.
+
+1. Immediately after opening and before any I/O, call ``setvbuf(stream, nullptr, _IONBF, 0)`` and check success.
+2. Pass the handle with ``stream_is_unbuffered=true``. The flag enables retries only. Keep buffering disabled
+   throughout the sink's lifetime and leave the flag false for buffered streams.
+
+This portable example uses a file. The same sequence works for a POSIX pipe opened with ``fdopen()``.
+
+.. literalinclude:: snippets/quill_docs_example_unbuffered_stream.cpp
+   :language: cpp
+   :linenos:
+
+The flag is available only on direct ``StreamSink`` construction. ``ConsoleSink`` and ``FileSink`` do not expose
+it. On POSIX, changing the ``FILE*`` in ``FileEventNotifier::after_open`` or disabling the :ref:`sink buffer
+<sink_types:filesink>` does not enable retries.
+
+Use ``StreamSink::safe_fwrite_unbuffered()`` directly only after the same checked ``_IONBF`` setup.
+``StreamSink::safe_fwrite()`` reports short writes normally. A C library can discard buffered data on
+error, so retrying ``fwrite()`` cannot recover those bytes reliably.
+
+AndroidSink
+~~~~~~~~~~~
+
+:cpp:class:`AndroidSink` writes to the Android log through the NDK logging API.
+
+NullSink
+~~~~~~~~
+
+:cpp:class:`NullSink` discards messages. Use it for performance tests or to silence a logger while keeping
+its log calls in place.
+
+SystemdSink
+~~~~~~~~~~~
+
+:cpp:class:`SystemdSink` writes to the systemd journal on Linux. It sends each record to the socket of journald in the
+journal's native protocol, as ``sd_journal_send()`` does, so it needs no ``libsystemd``: the fields ``MESSAGE``,
+``PRIORITY``, ``TID``, ``SYSLOG_IDENTIFIER``, ``CODE_FILE``, ``CODE_LINE`` and ``CODE_FUNC``. As with
+``sd_journal_send()``, a value ends at its first NUL byte and the white space at its end is left out.
+
+- A record too large for a datagram goes to journald in a sealed memfd, which needs Linux 3.17.
+- Without journald, e.g. in a container, the records are discarded without an error, as ``sd_journal_send()``
+  discards them. Other failures, e.g. a journald that stopped, go to ``BackendOptions::error_notifier``.
+- A send waits while the queue of journald is full, as a file sink waits for a slow disk.
+- Each sink holds its own socket, one file descriptor, and keeps the buffer of its largest record: loggers can share
+  one sink whose identifier is empty, which sets ``SYSLOG_IDENTIFIER`` to the name of each logger.
+- A service that allows only listed system calls must allow ``sendto`` for records and ``sendmsg`` for a memfd.
+
+``SystemdSink.h`` shares the :ref:`syslog macro names <sink_types:syslogsink>`. This example uses prefixed macros.
+
+.. literalinclude:: snippets/quill_docs_systemd_sink.cpp
+   :language: cpp
+   :linenos:

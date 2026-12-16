@@ -1,0 +1,163 @@
+name: Coverage
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'scripts/**'
+
+  # Tests a change to the coverage setup, without uploading the reports
+  pull_request:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/coverage.yml'
+      - '.github/actions/**'
+      - '.github/scripts/llvm_coverage.py'
+
+permissions:
+  contents: read
+
+# Every job measures the tests with Clang's source-based coverage on one platform and uploads an
+# LCOV report of include/quill under its own flag. Codecov merges the reports of a commit, so code
+# that only one platform or C++ standard compiles is measured too.
+jobs:
+  coverage:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-cxx17
+            os: ubuntu-26.04
+            std: 17
+            optional_sinks: true
+            generator: Ninja
+            cxx: clang++-21
+            llvm_profdata: llvm-profdata-21
+            llvm_cov: llvm-cov-21
+            python: python3
+          # The literal macro-free functions, such as quill::info(logger, "..."), use consteval
+          - name: linux-cxx20
+            os: ubuntu-26.04
+            std: 20
+            generator: Ninja
+            cxx: clang++-21
+            llvm_profdata: llvm-profdata-21
+            llvm_cov: llvm-cov-21
+            python: python3
+          - name: macos
+            os: macos-26
+            std: 17
+            generator: Unix Makefiles
+            cxx: clang++
+            llvm_profdata: xcrun llvm-profdata
+            llvm_cov: xcrun llvm-cov
+            python: python3
+          - name: windows
+            os: windows-2022
+            std: 17
+            generator: Ninja
+            cxx: clang-cl
+            llvm_profdata: llvm-profdata
+            llvm_cov: llvm-cov
+            python: python
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # The image has clang-21 and Ninja, and llvm-21 as a package that clang-21 recommends
+      - name: Install the LLVM tools
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v llvm-profdata-21 > /dev/null || ! command -v llvm-cov-21 > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y llvm-21
+          fi
+
+      - name: Install LLVM
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/install-llvm
+        with:
+          version: "19.1.7"
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G "${{ matrix.generator }}" -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_CXX_STANDARD=${{ matrix.std }} \
+            -DQUILL_BUILD_TESTS=ON -DQUILL_CODE_COVERAGE=ON
+
+      - name: Build
+        run: cmake --build build --parallel 4
+
+      - name: Test
+        # Each binary writes its counts to build/profiles. Remove the counts of the build, where
+        # doctest runs every test program to list its tests.
+        run: |
+          cmake -E rm -rf build/profiles
+          ctest --test-dir build --parallel 4 --output-on-failure
+
+      # The Syslog and Prometheus sinks are a separate project, which needs prometheus-cpp
+      - name: Build prometheus-cpp
+        if: matrix.optional_sinks
+        run: |
+          # GitHub at times answers the clone of another repository with a 403, so try it again
+          for attempt in 1 2 3 4 5; do
+            if git clone --depth 1 --branch v1.3.0 --recurse-submodules --shallow-submodules \
+                 https://github.com/jupp0r/prometheus-cpp.git "$RUNNER_TEMP/prometheus-cpp"; then
+              break
+            fi
+
+            rm -rf "$RUNNER_TEMP/prometheus-cpp"
+            sleep $((attempt * 10))
+          done
+
+          cmake -S "$RUNNER_TEMP/prometheus-cpp" -B "$RUNNER_TEMP/prometheus-cpp/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DENABLE_PUSH=OFF -DENABLE_COMPRESSION=OFF -DENABLE_TESTING=OFF \
+            -DUSE_THIRDPARTY_LIBRARIES=ON -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/prometheus-install"
+          cmake --build "$RUNNER_TEMP/prometheus-cpp/build" --target install --parallel 4
+
+      - name: Test the optional sinks
+        if: matrix.optional_sinks
+        run: |
+          cmake -S test/optional_sinks_compile_test -B build-optional-sinks -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/prometheus-install" \
+            -DQUILL_CODE_COVERAGE=ON
+          cmake --build build-optional-sinks --parallel 4
+          ctest --test-dir build-optional-sinks --output-on-failure
+
+      - name: Write the report
+        run: |
+          build_dirs="build"
+          if [[ -d build-optional-sinks ]]; then
+            build_dirs="$build_dirs build-optional-sinks"
+          fi
+
+          ${{ matrix.python }} .github/scripts/llvm_coverage.py coverage.lcov $build_dirs \
+            --llvm-profdata "${{ matrix.llvm_profdata }}" --llvm-cov "${{ matrix.llvm_cov }}"
+
+      - name: Upload coverage to Codecov
+        if: github.event_name != 'pull_request'
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: coverage.lcov
+          disable_search: true
+          plugins: noop
+          flags: ${{ matrix.name }}
+          name: ${{ matrix.name }}
+          fail_ci_if_error: true
+          verbose: true
