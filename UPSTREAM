@@ -1,0 +1,8 @@
+# Where src/ comes from: the upstream release archive, unpacked byte for byte, never edited.
+project    https://github.com/odygrd/quill
+version    14.1.0
+archive    https://github.com/odygrd/quill/releases/download/v14.1.0/quill-14.1.0.zip
+sha256     00e40a1938728385e8bb1af777e31aeb12e0861f8512904c4cc663afcfadf3bc
+signature  none: the sha256 is GitHub's digest of the release asset
+strip      1
+license    MIT
